@@ -158,6 +158,33 @@ After landing this branch, build the deployed connector with `npm ci` and
 tools. Repeat on every machine using a separate connector checkout. Building a
 private worktree does not update an already-running server.
 
+### Request pacing and rate limits (b5299)
+
+All MCP tool operations share a bounded serial queue (128 pending operations).
+Duplicate lookup, mutation and verification run together, so parallel calls do
+not race the duplicate check. A queued cancelled request is not executed.
+Authentication and data requests share a second bounded queue and start at
+least one second apart. Concurrent connection attempts share one login.
+Authentication refreshes initiated by the HTTP library remain supported.
+
+HTTP 429 starts a process-wide cooldown: respect `Retry-After` seconds or an
+HTTP date, with a minimum of 60 seconds; missing/invalid headers use five
+minutes. Queued and newly submitted requests fail with the retry time without
+contacting the service during that cooldown. Retry explicitly after it expires;
+there is no automatic replay of uncertain writes or generic reconnect/retry.
+Each running connector has its own limiter; this cannot guarantee the service
+will never rate-limit an account used by multiple clients. Restarting loses the
+in-memory cooldown, so do not restart repeatedly to retry a rate-limited account.
+
+Bulk recipe failures report confirmed additions/restores, already-present items,
+the unconfirmed ingredient remainder and recipes not attempted. A failed write
+may have persisted: refresh before resubmitting. `add_ingredients_to_list` accepts
+saved recipe selectors, not an arbitrary freeform shopping list. For freeform
+items use sequential `add_item_to_list` calls, retaining every failed item's
+name and quantity for reconciliation. Success is server readback, not proof
+that a particular phone has synced. Blank phone lists alongside items visible
+to another household member do not prove lost writes or a general outage.
+
 ### `add_item_to_list`
 
 Add a freeform item to a shopping list. If the item already exists and is checked off, it will be unchecked instead of duplicated.
@@ -174,8 +201,10 @@ not infer units or convert amounts.
 
 A new item is reported as added only after a fresh read confirms its name and
 quantity. An error after sending a write does not imply rollback; retrying first
-refreshes the list and uses the existing duplicate checks. Existing items retain
-their quantities, including when a checked item is unchecked. The two bulk
+refreshes the list and uses the existing duplicate checks. Unchecked existing items
+retain their quantities. Restoring a checked item uses the supplied quantity,
+including clearing it with an empty string; omitting quantity preserves the old
+value. Both the unchecked state and quantity are verified by a fresh read. The two bulk
 recipe tools use the same writer, preserving ingredient quantities and keeping
 duplicate handling current across a batch.
 
@@ -241,6 +270,8 @@ must be updated separately.
 | `vendor/anylist-uuid` | Implements AnyList's sole `require('uuid/v4')()` call with Node's `crypto.randomUUID()`. Argument-taking UUID forms are deliberately unsupported. |
 | `test/dependencies.test.cjs` and `test/fixtures/protobuf-v5.json` | Compare synthetic legacy wire fixtures, optional field presence, 64-bit values, recipe/calendar/ingredient operations, malformed nesting and decoder recovery. Fixtures were generated with the prior lockfile's protobufjs 5.0.3. Wire field ordering may differ without changing values. |
 | `test/input-limits.test.cjs` | Drives the MCP tools and shipped stdio entry point through acceptance, refusal and reconnect/retry. Confirms oversized arrays do not produce one error per element. |
+| `src/request-gate.ts` | Process-local request pacing, cooldown, bounded tool/request queues, cancellation and nested authentication refresh. |
+| `test/rate-limits.test.cjs` | Virtual-clock pacing, cooldown, bounded queues, recovery, ordered tools and nested authentication refresh. MCP batch and partial-failure regressions are in `test/quantities.test.cjs`. |
 
 The root `protobufjs` and `uuid` dependencies are local, narrowly scoped adapters,
 not the original packages. The AnyList overrides refer to those root dependencies

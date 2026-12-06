@@ -11,6 +11,8 @@ process.env.ANYLIST_EMAIL = 'fixture@example.invalid';
 process.env.ANYLIST_PASSWORD = 'fixture-only';
 let data, writes, failWrite, failRead, ignoreWrite, failVerification;
 beforeEach(() => {
+  // Protocol fixtures use virtual pacing; the gate suite measures actual spacing.
+  AnyListClient.getInstance().requestGate.sleep = async () => {};
   writes = []; failWrite = false; failRead = false; ignoreWrite = false; failVerification = false;
   data = {
     shoppingListsResponse: { newLists: [{ identifier: 'list-fixture', name: 'Groceries', items: [

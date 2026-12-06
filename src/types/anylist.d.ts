@@ -25,6 +25,7 @@ declare module 'anylist' {
     identifier: string;
     categoryMatchId: string;
     category: string;
+    checked: boolean;
     quantityPb: { rawQuantity?: string | null; amount?: string | null; unit?: string | null } | null;
     deprecatedQuantity: string | null;
     toBuffer(): Buffer;
@@ -112,13 +113,14 @@ declare module 'anylist' {
 
   class AnyList extends EventEmitter {
     uid: string;
-    client: { post(path: string, options: { body: import("form-data") }): Promise<unknown> };
+    authClient: AnyList["client"];
+    client: { post(path: string, options?: { body: import("form-data") }): Promise<{ body: Buffer | string }> };
     protobuf: {
       ListItem: {
         new (fields: { identifier: string; listId: string; name: string; checked: boolean; categoryMatchId: string; quantityPb?: { rawQuantity: string }; deprecatedQuantity?: string }): DecodedItem;
         decode(buffer: Buffer): DecodedItem;
       };
-      PBListOperation: new (fields: { metadata: { operationId: string; handlerId: string; userId: string }; listId: string; listItemId: string; listItem: DecodedItem; originalValue?: string }) => object;
+      PBListOperation: new (fields: { metadata: { operationId: string; handlerId: string; userId: string }; listId: string; listItemId: string; listItem: DecodedItem; updatedValue?: string; originalValue?: string }) => object;
       PBListOperationList: new (fields: { operations: object[] }) => { toBuffer(): Buffer };
     };
     lists: List[];

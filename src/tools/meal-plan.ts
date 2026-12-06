@@ -1,3 +1,4 @@
+import { serialTool } from '../request-gate.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AnyListClient } from '../anylist-client.js';
@@ -27,7 +28,7 @@ export function registerMealPlanTools(server: McpServer) {
         end_date: z.string().optional().describe('End date in YYYY-MM-DD format (defaults to this Sunday)'),
       }),
     },
-    async ({ start_date, end_date }) => {
+    serialTool(async ({ start_date, end_date }) => {
       try {
         const client = AnyListClient.getInstance();
         const events = await client.getMealPlanningCalendarEvents();
@@ -61,7 +62,7 @@ export function registerMealPlanTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -78,7 +79,7 @@ export function registerMealPlanTools(server: McpServer) {
         label: z.string().optional().describe('Meal label, e.g. "Breakfast", "Lunch", "Dinner" (case-insensitive match)'),
       }),
     },
-    async ({ date, recipe_name, recipe_id, title, label }) => {
+    serialTool(async ({ date, recipe_name, recipe_id, title, label }) => {
       try {
         const client = AnyListClient.getInstance();
 
@@ -131,6 +132,6 @@ export function registerMealPlanTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 }

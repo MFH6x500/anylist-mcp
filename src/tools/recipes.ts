@@ -1,3 +1,4 @@
+import { serialTool } from '../request-gate.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AnyListClient } from '../anylist-client.js';
@@ -13,7 +14,7 @@ export function registerRecipeTools(server: McpServer) {
         search: z.string().optional().describe('Optional text to filter recipes by name (case-insensitive)'),
       }),
     },
-    async ({ search }) => {
+    serialTool(async ({ search }) => {
       try {
         const client = AnyListClient.getInstance();
         const recipes = await client.getRecipes();
@@ -42,7 +43,7 @@ export function registerRecipeTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -56,7 +57,7 @@ export function registerRecipeTools(server: McpServer) {
         recipe_id: z.string().optional().describe('Recipe identifier for exact lookup'),
       }),
     },
-    async ({ recipe_name, recipe_id }) => {
+    serialTool(async ({ recipe_name, recipe_id }) => {
       try {
         if (!recipe_name && !recipe_id) {
           return {
@@ -113,6 +114,6 @@ export function registerRecipeTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 }

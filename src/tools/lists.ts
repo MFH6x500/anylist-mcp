@@ -1,3 +1,4 @@
+import { serialTool } from '../request-gate.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AnyListClient } from '../anylist-client.js';
@@ -11,7 +12,7 @@ export function registerListTools(server: McpServer) {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true },
     },
-    async () => {
+    serialTool(async () => {
       try {
         const categories = await AnyListClient.getInstance().getCategories();
         return { content: [{ type: 'text', text: JSON.stringify(categories, null, 2) }] };
@@ -21,7 +22,7 @@ export function registerListTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -37,7 +38,7 @@ export function registerListTools(server: McpServer) {
       }),
       annotations: { destructiveHint: false, idempotentHint: true },
     },
-    async ({ list_name, item_id, category_name, category_match_id }) => {
+    serialTool(async ({ list_name, item_id, category_name, category_match_id }) => {
       try {
         if ((category_name === undefined) === (category_match_id === undefined)) {
           throw new Error('Provide exactly one of category_name or category_match_id');
@@ -74,7 +75,7 @@ export function registerListTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -84,7 +85,7 @@ export function registerListTools(server: McpServer) {
       description: 'List all shopping lists in the AnyList account.',
       inputSchema: z.object({}),
     },
-    async () => {
+    serialTool(async () => {
       try {
         const client = AnyListClient.getInstance();
         const lists = await client.getLists();
@@ -105,7 +106,7 @@ export function registerListTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -117,7 +118,7 @@ export function registerListTools(server: McpServer) {
         list_name: z.string().describe('Name of the list to retrieve items from'),
       }),
     },
-    async ({ list_name }) => {
+    serialTool(async ({ list_name }) => {
       try {
         const client = AnyListClient.getInstance();
         await client.getLists();
@@ -151,7 +152,7 @@ export function registerListTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -165,7 +166,7 @@ export function registerListTools(server: McpServer) {
         quantity: z.string().optional().describe('Quantity string, e.g. "2 lbs" or "3"'),
       }),
     },
-    async ({ item_name, list_name, quantity }) => {
+    serialTool(async ({ item_name, list_name, quantity }) => {
       try {
         const client = AnyListClient.getInstance();
         await client.getLists();
@@ -182,8 +183,7 @@ export function registerListTools(server: McpServer) {
         const existing = list.getItemByName(item_name);
         if (existing) {
           if (existing.checked) {
-            existing.checked = false;
-            await existing.save();
+            await client.restoreItem(list.identifier, existing.identifier, quantity);
             return {
               content: [{ type: 'text', text: `"${item_name}" was already on "${list_name}" (checked off) — unchecked it` }],
             };
@@ -200,11 +200,11 @@ export function registerListTools(server: McpServer) {
         };
       } catch (error) {
         return {
-          content: [{ type: 'text', text: `Error adding item: ${error instanceof Error ? error.message : String(error)}` }],
+          content: [{ type: 'text', text: `Item "${item_name}" on "${list_name}" not confirmed: ${error instanceof Error ? error.message : String(error)}` }],
           isError: true,
         };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -221,7 +221,7 @@ export function registerListTools(server: McpServer) {
         event_date: z.string().optional().describe('Meal plan event date in YYYY-MM-DD format'),
       }),
     },
-    async ({ recipe_name, recipe_id, ingredient_name, list_name, event_id, event_date }) => {
+    serialTool(async ({ recipe_name, recipe_id, ingredient_name, list_name, event_id, event_date }) => {
       try {
         if (!recipe_name && !recipe_id) {
           return {
@@ -289,6 +289,6 @@ export function registerListTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 }

@@ -1,3 +1,4 @@
+import { serialTool } from '../request-gate.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AnyListClient } from '../anylist-client.js';
@@ -12,27 +13,32 @@ async function addRecipeIngredientsToList(
   const skipped: string[] = [];
   const unchecked: string[] = [];
 
-  for (const ingredient of recipe.ingredients) {
-    const ingredientName = ingredient.name || ingredient.rawIngredient;
-    if (!ingredientName) continue;
+  for (const [index, ingredient] of recipe.ingredients.entries()) {
+    try {
+      const ingredientName = ingredient.name || ingredient.rawIngredient;
+      if (!ingredientName) continue;
 
-    const existing = list.getItemByName(ingredientName);
-    if (existing) {
-      if (existing.checked) {
-        existing.checked = false;
-        await existing.save();
-        unchecked.push(ingredientName);
-      } else {
-        skipped.push(ingredientName);
+      const existing = list.getItemByName(ingredientName);
+      if (existing) {
+        if (existing.checked) {
+          const restored = await client.restoreItem(list.identifier, existing.identifier, ingredient.quantity || undefined);
+          list.items[list.items.indexOf(existing)] = restored;
+          unchecked.push(ingredientName);
+        } else {
+          skipped.push(ingredientName);
+        }
+        continue;
       }
-      continue;
-    }
 
-    await client.addItem(list, {
-      name: ingredientName,
-      quantity: ingredient.quantity || undefined,
-    });
-    added.push(ingredientName);
+      await client.addItem(list, {
+        name: ingredientName,
+        quantity: ingredient.quantity || undefined,
+      });
+      added.push(ingredientName);
+    } catch (error) {
+      const pending = recipe.ingredients.slice(index).map(i => i.name || i.rawIngredient).filter(Boolean);
+      throw new Error(`Partial recipe "${recipe.name}": confirmed added [${added.join(', ')}]; unchecked [${unchecked.join(', ')}]; already present [${skipped.join(', ')}]. Not confirmed / not attempted [${pending.join(', ')}]. ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   return { added, skipped, unchecked };
@@ -64,7 +70,7 @@ export function registerGroceryTools(server: McpServer) {
         list_name: z.string().default('Groceries').describe('Target list name (defaults to "Groceries")'),
       }),
     },
-    async ({ recipe_name, recipe_id, list_name }) => {
+    serialTool(async ({ recipe_name, recipe_id, list_name }) => {
       try {
         if (!recipe_name && !recipe_id) {
           return {
@@ -107,7 +113,7 @@ export function registerGroceryTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -122,7 +128,7 @@ export function registerGroceryTools(server: McpServer) {
         list_name: z.string().default('Groceries').describe('Target list name (defaults to "Groceries")'),
       }),
     },
-    async ({ recipe_names, recipe_ids, list_name }) => {
+    serialTool(async ({ recipe_names, recipe_ids, list_name }) => {
       try {
         if (!recipe_names?.length && !recipe_ids?.length) {
           return {
@@ -170,8 +176,12 @@ export function registerGroceryTools(server: McpServer) {
         let totalSkipped = 0;
         let totalUnchecked = 0;
 
-        for (const recipe of resolvedRecipes) {
-          const result = await addRecipeIngredientsToList(client, recipe, list);
+        for (const [index, recipe] of resolvedRecipes.entries()) {
+          let result;
+          try { result = await addRecipeIngredientsToList(client, recipe, list); }
+          catch (error) {
+            throw new Error(`${lines.join('\n')}\n${error instanceof Error ? error.message : String(error)}\nRecipes not attempted: ${resolvedRecipes.slice(index + 1).map(r => r.name).join(', ')}`);
+          }
           totalAdded += result.added.length;
           totalSkipped += result.skipped.length;
           totalUnchecked += result.unchecked.length;
@@ -195,6 +205,6 @@ export function registerGroceryTools(server: McpServer) {
           isError: true,
         };
       }
-    },
+    }),
   );
 }

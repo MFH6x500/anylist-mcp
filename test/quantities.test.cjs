@@ -1,6 +1,7 @@
 const { test, beforeEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const AnyList = require('anylist');
+const { AnyListClient } = require('../dist/anylist-client.js');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
@@ -8,8 +9,13 @@ const { registerListTools } = require('../dist/tools/lists.js');
 const { registerGroceryTools } = require('../dist/tools/groceries.js');
 process.env.ANYLIST_EMAIL = 'fixture@example.invalid';
 process.env.ANYLIST_PASSWORD = 'fixture';
-let data, writes, ignoreWrite, failWrite;
+let data, writes, ignoreWrite, failWrite, rateWrite, logins, requests;
 beforeEach(() => {
+  // Protocol fixtures use virtual pacing; the gate suite measures actual spacing.
+  let clock = 0;
+  AnyListClient.getInstance().requestGate = new (require('../dist/request-gate.js').RequestGate)(()=>clock, async ms=>{clock+=ms});
+  AnyListClient.getInstance().connected = false;
+  rateWrite=false; logins=0; requests=0;
   writes = []; ignoreWrite = false; failWrite = false;
   data = {
     shoppingListsResponse: { newLists: [{ identifier: 'list', name: 'Groceries', items: [] }] },
@@ -19,10 +25,13 @@ beforeEach(() => {
   };
 });
 mock.method(AnyList.prototype, 'login', async function () {
+  logins++;
   this.uid = 'fixture-user';
   this.client = { post: async (path, options) => {
+    requests++;
     if (path === 'data/user-data/get') return { body: new this.protobuf.PBUserDataResponse(data).toBuffer() };
     assert.equal(path, 'data/shopping-lists/update');
+    if (rateWrite) throw {response:{statusCode:429,headers:{'retry-after':'600'}}};
     if (failWrite) throw new Error('Fixture failure');
     const body = options.body.getBuffer();
     const ops = this.protobuf.PBListOperationList.decode(body.subarray(body.indexOf('\r\n\r\n') + 4, body.lastIndexOf('\r\n--'))).operations;
@@ -32,7 +41,10 @@ mock.method(AnyList.prototype, 'login', async function () {
       const list = data.shoppingListsResponse.newLists.find(l => l.identifier === op.listId);
       if (op.metadata.handlerId === 'add-shopping-list-item') list.items.push(op.listItem);
       else if (op.metadata.handlerId === 'set-list-item-checked') list.items.find(i => i.identifier === op.listItemId).checked = op.updatedValue === 'y';
-      else assert.fail('Unexpected operation');
+      else if (op.metadata.handlerId === 'set-list-item-quantity') {
+        const item = list.items.find(i => i.identifier === op.listItemId);
+        item.quantityPb = op.listItem.quantityPb; item.deprecatedQuantity = op.listItem.deprecatedQuantity;
+      } else assert.fail('Unexpected operation');
     }
     return { body: Buffer.alloc(0) };
   } };
@@ -70,11 +82,11 @@ test('read structured and deprecated quantities without erasing their units', ()
   ];
   assert.deepEqual((await items(call)).map(i=>i.quantity), ['1 1/2 cups','2 bags']);
 }));
-test('checked duplicate is unchecked without changing its quantity', () => withTools(async call => {
+test('checked duplicate is unchecked and uses the requested quantity', () => withTools(async call => {
   data.shoppingListsResponse.newLists[0].items.push({identifier:'a',listId:'list',name:'Milk',checked:true,quantityPb:{rawQuantity:'2 cups'}});
   ok(await call('add_item_to_list',{list_name:'Groceries',item_name:'Milk',quantity:'8 cups'}));
-  assert.equal(writes.length,1); assert.equal(writes[0].metadata.handlerId,'set-list-item-checked');
-  assert.equal((await items(call))[0].quantity,'2 cups');
+  assert.equal(writes.length,2); assert.equal(writes[0].metadata.handlerId,'set-list-item-checked');
+  assert.equal((await items(call))[0].quantity,'8 cups');
   assert.equal((await items(call))[0].checked,false);
 }));
 for (const tool of ['add_recipe_ingredients_to_list', 'add_ingredients_to_list']) {
@@ -91,3 +103,40 @@ test('ignored add and failed save are errors, retry does not duplicate a success
   failWrite=false; ok(await call('add_item_to_list',args)); ok(await call('add_item_to_list',args));
   assert.equal((await items(call)).length,1);
 }));
+
+test('32 parallel MCP adds are all confirmed, and duplicate names cannot pass lookup together', () => withTools(async call => {
+ const results = await Promise.all(Array.from({length:32},(_,n)=>call('add_item_to_list',{list_name:'Groceries',item_name:'Fixture '+n,quantity:'2'})));
+ results.forEach(ok);assert.equal((await items(call)).length,32);
+ await Promise.all(Array.from({length:8},()=>call('add_item_to_list',{list_name:'Groceries',item_name:'One duplicate'}))).then(r=>r.forEach(ok));
+ assert.equal((await items(call)).length,33);
+}));
+test('checked duplicate with omitted quantity preserves it; ignored restore never reports success', () => withTools(async call => {
+ data.shoppingListsResponse.newLists[0].items.push({identifier:'a',listId:'list',name:'Milk',checked:true,quantityPb:{rawQuantity:'2 cups'}});
+ ignoreWrite=true;assert.equal((await call('add_item_to_list',{list_name:'Groceries',item_name:'Milk',quantity:'8 cups'})).isError,true);
+ ignoreWrite=false;ok(await call('add_item_to_list',{list_name:'Groceries',item_name:'Milk'}));
+ assert.equal((await items(call))[0].quantity,'2 cups');assert.equal((await items(call))[0].checked,false);
+}));
+
+test('32 MCP calls facing a write 429 do not reconnect, replay, or keep calling the service', () => withTools(async call => {
+ rateWrite=true;
+ const out=await Promise.all(Array.from({length:32},(_,n)=>call('add_item_to_list',{list_name:'Groceries',item_name:'Fixture '+n})));
+ assert.ok(out.every(r=>r.isError));assert.equal(logins,1);assert.equal(requests,2);assert.equal(writes.length,0);
+ assert.match(out[0].content[0].text,/not confirmed/);
+}));
+test('partial recipe failure names confirmed progress and the unconfirmed remainder', () => withTools(async call => {
+ const original=AnyListClient.getInstance().addItem.bind(AnyListClient.getInstance());
+ const stub=mock.method(AnyListClient.getInstance(),'addItem',async(...args)=>{
+   if(writes.length)throw Error('fixture stop');return original(...args);
+ });
+ try{const out=await call('add_ingredients_to_list',{list_name:'Groceries',recipe_ids:['recipe','recipe']});
+ assert.equal(out.isError,true);assert.match(out.content[0].text,/confirmed added \[Milk\]/);assert.match(out.content[0].text,/Not confirmed \/ not attempted \[Flour, Milk\]/);assert.match(out.content[0].text,/Recipes not attempted: Fixture Recipe/);
+ }finally{stub.mock.restore();}
+}));
+test('concurrent direct reads share exactly one connection attempt',async()=>{
+ await Promise.all(Array.from({length:32},()=>AnyListClient.getInstance().getLists()));assert.equal(logins,1);
+});
+test('paced authentication wrapper preserves the library post().json() contract',async()=>{
+ const transport={post:async()=>({body:JSON.stringify({access_token:'fixture'})})};
+ AnyListClient.getInstance().wrapRequests(transport);
+ assert.deepEqual(await transport.post('auth/token').json(),{access_token:'fixture'});
+});

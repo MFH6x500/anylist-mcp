@@ -1,3 +1,4 @@
+import { RequestGate } from './request-gate.js';
 import AnyList from 'anylist';
 import FormData from 'form-data';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +8,9 @@ let instance: AnyListClient | null = null;
 export class AnyListClient {
   private client: AnyList;
   private connected = false;
+  private connecting: Promise<void> | null = null;
+  private readonly requestGate = new RequestGate();
+  private readonly wrapped = new WeakSet<object>();
 
   private constructor() {
     const email = process.env.ANYLIST_EMAIL;
@@ -15,6 +19,8 @@ export class AnyListClient {
       throw new Error('ANYLIST_EMAIL and ANYLIST_PASSWORD environment variables are required');
     }
     this.client = new AnyList({ email, password, credentialsFile: null });
+    this.wrapRequests(this.client.authClient);
+    this.wrapRequests(this.client.client);
   }
 
   static getInstance(): AnyListClient {
@@ -24,31 +30,41 @@ export class AnyListClient {
     return instance;
   }
 
-  private async ensureConnected(): Promise<void> {
-    if (!this.connected) {
-      await this.client.login(false);
-      this.connected = true;
-    }
+  private wrapRequests(transport: AnyList['client']) {
+    if (this.wrapped.has(transport)) return;
+    this.wrapped.add(transport);
+    const post = transport.post.bind(transport);
+    transport.post = ((...args: Parameters<typeof post>) => {
+      const result = this.requestGate.run(() => post(...args));
+      // got's authentication path uses post(...).json(); preserve that interface.
+      return Object.assign(result, { json: () => result.then(response => JSON.parse(String(response.body))) });
+    }) as typeof transport.post;
   }
 
-  private async withReconnect<T>(fn: () => Promise<T>): Promise<T> {
-    try {
-      await this.ensureConnected();
-      return await fn();
-    } catch (error) {
-      // Retry once after reconnecting
-      this.connected = false;
-      await this.ensureConnected();
-      return await fn();
+  private async ensureConnected(): Promise<void> {
+    if (this.connected) return;
+    if (!this.connecting) {
+      this.connecting = this.client.login(false).then(() => {
+        this.wrapRequests(this.client.client);
+        this.connected = true;
+      }).finally(() => { this.connecting = null; });
     }
+    await this.connecting;
+  }
+
+  private async withConnection<T>(fn: () => Promise<T>): Promise<T> {
+    // The library refreshes expired authentication itself. Never reconnect and
+    // replay arbitrary failures (especially 429 or uncertain mutations).
+    await this.ensureConnected();
+    return fn();
   }
 
   async getLists() {
-    return this.withReconnect(() => this.client.getLists());
+    return this.withConnection(() => this.client.getLists());
   }
 
   async getCategories(refreshCache = true) {
-    return this.withReconnect(async () => {
+    return this.withConnection(async () => {
       // Reuse the pinned library's decoded response, authentication and cache.
       // Category record IDs are NOT the match IDs accepted by Item.save().
       const data = await this.client._getUserData(refreshCache);
@@ -130,20 +146,49 @@ export class AnyListClient {
     return verified;
   }
 
+  async restoreItem(listId: string, itemId: string, quantity?: string) {
+    const data = await this.client._getUserData(false);
+    const source = data.shoppingListsResponse.newLists.find(list => list.identifier === listId)
+      ?.items.find(item => item.identifier === itemId);
+    if (!source) throw new Error('Item unavailable in refreshed snapshot');
+    const oldQuantity = (await this.getItemQuantities(listId)).get(itemId) ?? null;
+    const expected = quantity === undefined ? oldQuantity : quantity || null;
+    const item = this.client.protobuf.ListItem.decode(source.toBuffer());
+    item.checked = false;
+    item.quantityPb = expected ? { rawQuantity: expected } : null;
+    item.deprecatedQuantity = expected;
+    const operations = [new this.client.protobuf.PBListOperation({
+      metadata: { operationId: randomUUID(), handlerId: 'set-list-item-checked', userId: this.client.uid },
+      listId, listItemId: itemId, listItem: item, updatedValue: 'n',
+    })];
+    if (quantity !== undefined && expected !== oldQuantity) operations.push(new this.client.protobuf.PBListOperation({
+      metadata: { operationId: randomUUID(), handlerId: 'set-list-item-quantity', userId: this.client.uid },
+      listId, listItemId: itemId, listItem: item, updatedValue: quantity,
+    }));
+    const form = new FormData();
+    form.append('operations', new this.client.protobuf.PBListOperationList({ operations }).toBuffer());
+    await this.client.client.post('data/shopping-lists/update', { body: form });
+    const verified = (await this.getLists()).find(list => list.identifier === listId)?.getItemById(itemId);
+    if (!verified || verified.checked || (await this.getItemQuantities(listId)).get(itemId) !== expected) {
+      throw new Error('Restored item or requested quantity was not confirmed on a fresh read; refresh before retrying');
+    }
+    return verified;
+  }
+
   getListByName(name: string) {
     return this.client.getListByName(name);
   }
 
   async getRecipes() {
-    return this.withReconnect(() => this.client.getRecipes());
+    return this.withConnection(() => this.client.getRecipes());
   }
 
   async getMealPlanningCalendarEvents() {
-    return this.withReconnect(() => this.client.getMealPlanningCalendarEvents());
+    return this.withConnection(() => this.client.getMealPlanningCalendarEvents());
   }
 
   async createEvent(event: { title?: string; date?: Date | string; recipeId?: string; labelId?: string }) {
-    return this.withReconnect(() => this.client.createEvent(event));
+    return this.withConnection(() => this.client.createEvent(event));
   }
 
   get labels() {
