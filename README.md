@@ -11,7 +11,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server that c
 
 ## Prerequisites
 
-- Node.js >= 18
+- Node.js >= 22.13 (built-in `node:sqlite`, no separate database service)
 - An AnyList account (email/password)
 
 ## Setup
@@ -43,6 +43,7 @@ The server requires your AnyList credentials as environment variables:
 |---|---|
 | `ANYLIST_EMAIL` | Your AnyList account email |
 | `ANYLIST_PASSWORD` | Your AnyList account password |
+| `ANYLIST_STATE_DIR` | Optional machine-local shared-state directory; all connector processes for an account must use the same directory. Default: `~/.cache/anylist-mcp`. Never place it in Dropbox or another shared mount. |
 
 ### Claude Desktop
 
@@ -172,9 +173,40 @@ HTTP date, with a minimum of 60 seconds; missing/invalid headers use five
 minutes. Queued and newly submitted requests fail with the retry time without
 contacting the service during that cooldown. Retry explicitly after it expires;
 there is no automatic replay of uncertain writes or generic reconnect/retry.
-Each running connector has its own limiter; this cannot guarantee the service
-will never rate-limit an account used by multiple clients. Restarting loses the
-in-memory cooldown, so do not restart repeatedly to retry a rate-limited account.
+
+### Shared sessions across Claude processes (b5300)
+
+Servers for the same account on one Mac share a SQLite transaction around login,
+HTTP requests and token refresh. They reuse the saved client ID and tokens instead
+of starting another password login for each Claude session. Access and refresh
+tokens are encrypted with AES-256-GCM using a key derived from the configured
+password; the password is never saved. The state directory is mode 0700 and each
+account database is mode 0600, named by a SHA-256 hash of the normalised email.
+It holds one replaceable row: encrypted tokens, next request start and cooldown.
+It stores no shopping data or append-only history and needs no retention job.
+
+Processes reload tokens before requests, so refreshes made by another server are
+reused. Requests start at least one second apart across these processes; a 429
+persists its cooldown for other processes and future sessions. Nested auth refresh
+uses the same transaction without waiting for itself. A crashed process releases
+its SQLite lock automatically. Waiting for another process is bounded at 30
+seconds; a busy error does not send a request or replay a write. Existing per-process
+queues remain bounded at 128. Whole MCP operations are serial only within each
+server; this does not make multi-request shopping mutations atomic across servers.
+
+For password changes or an unusable saved session, stop all connector clients and
+run `node dist/index.js --reset-session` with the normal credential environment.
+Then restart the clients. This clears saved tokens under the same transaction,
+allowing the next login to replace them. It deliberately retains service cooldown
+and pacing; deleting state to retry a rate-limited account is not recovery.
+A changed password cannot decrypt old tokens until this reset is run.
+
+Update and build every deployed connector on both Macs, check `node --version`
+against the new minimum, and reconnect **all** old MCP sessions: old binaries
+continue their independent logins until stopped. Both Macs keep separate local
+state. Other clients and the other Mac can still consume the service's account
+limit; this change cannot guarantee that AnyList will never return 429. No live
+account requests are needed to validate the coordination mechanism.
 
 Bulk recipe failures report confirmed additions/restores, already-present items,
 the unconfirmed ingredient remainder and recipes not attempted. A failed write
@@ -270,6 +302,8 @@ must be updated separately.
 | `vendor/anylist-uuid` | Implements AnyList's sole `require('uuid/v4')()` call with Node's `crypto.randomUUID()`. Argument-taking UUID forms are deliberately unsupported. |
 | `test/dependencies.test.cjs` and `test/fixtures/protobuf-v5.json` | Compare synthetic legacy wire fixtures, optional field presence, 64-bit values, recipe/calendar/ingredient operations, malformed nesting and decoder recovery. Fixtures were generated with the prior lockfile's protobufjs 5.0.3. Wire field ordering may differ without changing values. |
 | `test/input-limits.test.cjs` | Drives the MCP tools and shipped stdio entry point through acceptance, refusal and reconnect/retry. Confirms oversized arrays do not produce one error per element. |
+| `src/shared-session.ts` | Machine-local SQLite coordination, encrypted reusable tokens, persistent pacing/cooldown and token reset. One row per configured account; no append-only data. |
+| `test/shared-session.test.cjs` | Real subprocesses share one pinned-library login, pacing, restart cooldown, reset/relogin and crash recovery; no account access. |
 | `src/request-gate.ts` | Process-local request pacing, cooldown, bounded tool/request queues, cancellation and nested authentication refresh. |
 | `test/rate-limits.test.cjs` | Virtual-clock pacing, cooldown, bounded queues, recovery, ordered tools and nested authentication refresh. MCP batch and partial-failure regressions are in `test/quantities.test.cjs`. |
 

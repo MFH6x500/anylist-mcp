@@ -35,5 +35,8 @@
       "uuid": "$uuid",
       "tough-cookie": "^4.1.4"
     }
+  },
+  "engines": {
+    "node": ">=22.13.0"
   }
 }

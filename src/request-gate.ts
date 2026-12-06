@@ -64,3 +64,5 @@ export function serialTool<A extends unknown[]>(fn: (...args: A) => Promise<Call
     return task.finally(() => { queuedTools--; });
   });
 }
+
+export function requestCancelled() { return toolContext.getStore()?.aborted ?? false; }

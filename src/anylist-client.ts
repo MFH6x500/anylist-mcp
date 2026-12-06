@@ -1,4 +1,5 @@
-import { RequestGate } from './request-gate.js';
+import { SharedSession } from './shared-session.js';
+import { RequestGate, requestCancelled } from './request-gate.js';
 import AnyList from 'anylist';
 import FormData from 'form-data';
 import { randomUUID } from 'node:crypto';
@@ -8,6 +9,7 @@ let instance: AnyListClient | null = null;
 export class AnyListClient {
   private client: AnyList;
   private connected = false;
+  private readonly sharedSession: SharedSession;
   private connecting: Promise<void> | null = null;
   private readonly requestGate = new RequestGate();
   private readonly wrapped = new WeakSet<object>();
@@ -18,6 +20,7 @@ export class AnyListClient {
     if (!email || !password) {
       throw new Error('ANYLIST_EMAIL and ANYLIST_PASSWORD environment variables are required');
     }
+    this.sharedSession = new SharedSession(email, password);
     this.client = new AnyList({ email, password, credentialsFile: null });
     this.wrapRequests(this.client.authClient);
     this.wrapRequests(this.client.client);
@@ -35,7 +38,11 @@ export class AnyListClient {
     this.wrapped.add(transport);
     const post = transport.post.bind(transport);
     transport.post = ((...args: Parameters<typeof post>) => {
-      const result = this.requestGate.run(() => post(...args));
+      const result = this.requestGate.run(() => this.sharedSession.run(async () => {
+        this.sharedSession.load(this.client);
+        try { return await this.sharedSession.request(() => post(...args), () => requestCancelled()); }
+        finally { this.sharedSession.save(this.client); }
+      }));
       // got's authentication path uses post(...).json(); preserve that interface.
       return Object.assign(result, { json: () => result.then(response => JSON.parse(String(response.body))) });
     }) as typeof transport.post;
@@ -44,7 +51,11 @@ export class AnyListClient {
   private async ensureConnected(): Promise<void> {
     if (this.connected) return;
     if (!this.connecting) {
-      this.connecting = this.client.login(false).then(() => {
+      this.connecting = this.sharedSession.run(async () => {
+        this.sharedSession.load(this.client);
+        await this.client.login(false);
+        this.sharedSession.save(this.client);
+      }).then(() => {
         this.wrapRequests(this.client.client);
         this.connected = true;
       }).finally(() => { this.connecting = null; });

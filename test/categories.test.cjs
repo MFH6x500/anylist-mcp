@@ -1,5 +1,12 @@
 const { test, beforeEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
+// These protocol fixtures replace authentication; shared-session behavior is
+// exercised separately with real subprocesses and the pinned auth library.
+process.env.ANYLIST_STATE_DIR = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'anylist-protocol-'));
+const {SharedSession} = require('../dist/shared-session.js');
+mock.method(SharedSession.prototype, 'request', async function(fn) { return fn(); });
+mock.method(SharedSession.prototype, 'load', function() {});
+mock.method(SharedSession.prototype, 'save', function() {});
 const AnyList = require('anylist');
 const { AnyListClient } = require('../dist/anylist-client.js');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');

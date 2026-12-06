@@ -113,6 +113,9 @@ declare module 'anylist' {
 
   class AnyList extends EventEmitter {
     uid: string;
+    clientId?: string;
+    accessToken?: string;
+    refreshToken?: string;
     authClient: AnyList["client"];
     client: { post(path: string, options?: { body: import("form-data") }): Promise<{ body: Buffer | string }> };
     protobuf: {
