@@ -88,7 +88,8 @@ ANYLIST_EMAIL=you@example.com ANYLIST_PASSWORD=secret npm run dev
 | `get_list_items` | Get list items with quantities, categoryMatchId and categoryName |
 | `get_categories` | Get account category names and match IDs, including custom categories |
 | `set_item_category` | Assign an existing item to a category with fresh-read verification, or return it to Other |
-| `add_item_to_list` | Add a freeform item and quantity with duplicate checking and fresh-read verification |
+| `add_item_to_list` | Add or restore an item; an explicit quantity also updates an existing item, verified by a fresh read |
+| `set_item_quantity` | Set or clear an existing item’s absolute quantity by ID, preserving its checked state |
 | `add_ingredient_to_list` | Add a recipe ingredient to a list with proper categorization |
 
 ### Recipes
@@ -226,15 +227,18 @@ Add a freeform item to a shopping list. If the item already exists and is checke
 - `quantity` (optional) — e.g. "2 lbs", "3", "1 1/2 cups" or "to taste".
 
 Quantities are preserved as freeform text in `quantityPb.rawQuantity`, with
-`deprecatedQuantity` retained for older readers. Empty or omitted quantities
-mean no quantity. `get_list_items` reads raw quantity text, structured amount
+`deprecatedQuantity` retained for older readers. For a new item, empty or omitted quantities
+mean no quantity. For an existing item, an omitted quantity preserves its value;
+an explicit empty string clears it. `get_list_items` reads raw quantity text, structured amount
 and unit fields, or the older quantity field as available. The connector does
 not infer units or convert amounts.
 
 A new item is reported as added only after a fresh read confirms its name and
 quantity. An error after sending a write does not imply rollback; retrying first
-refreshes the list and uses the existing duplicate checks. Unchecked existing items
-retain their quantities. Restoring a checked item uses the supplied quantity,
+refreshes the list and uses the existing duplicate checks. An explicitly supplied quantity replaces the quantity of an unchecked existing
+item as an absolute value; it does not add or multiply amounts. Omitting it preserves
+the value. Ambiguous list or item names refuse without a write; use an item ID
+with `set_item_quantity` to distinguish duplicate item names. Restoring a checked item uses the supplied quantity,
 including clearing it with an empty string; omitting quantity preserves the old
 value. Both the unchecked state and quantity are verified by a fresh read. The two bulk
 recipe tools use the same writer, preserving ingredient quantities and keeping
@@ -245,6 +249,25 @@ connector encodes the current protobuf shape directly instead. `npm test`
 includes MCP-to-protobuf quantity round trips, structured and older quantity
 reads, duplicate/unchecked items, both bulk recipe tools and failed writes.
 It uses synthetic data and never connects to an account.
+
+### `set_item_quantity`
+
+- `list_name` (required): exact list name, which must be unique.
+- `item_id` (required): ID from `get_list_items` on that list.
+- `quantity` (required): absolute freeform value, or `""` to clear it.
+
+Returns `itemId`, `listName`, `quantity` (null when cleared), and `changed`.
+Preserves checked state and other item fields. An unchanged quantity sends no
+write. A failed or ignored save reports an error; a retry refreshes first and
+reconciles an already-applied write instead of creating another item.
+
+The quantity writer uses `set-list-item-quantity-v2` with `listItem.quantityPb`
+and `deprecatedQuantity`, as in the [public AnyList web client](https://www.anylist.com/static/webapp/js/app.min.js)
+inspected on 12 December 2026. The legacy `set-list-item-quantity` handler does
+not update the current quantity field. Regression fixtures reject that legacy
+path and exercise set, clear, omitted values, restore and retry through MCP.
+The connector verifies the requested value on a fresh read; synthetic tests
+do not establish live account acceptance.
 
 ### `add_ingredient_to_list`
 

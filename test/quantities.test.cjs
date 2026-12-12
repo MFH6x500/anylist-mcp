@@ -16,14 +16,14 @@ const { registerListTools } = require('../dist/tools/lists.js');
 const { registerGroceryTools } = require('../dist/tools/groceries.js');
 process.env.ANYLIST_EMAIL = 'fixture@example.invalid';
 process.env.ANYLIST_PASSWORD = 'fixture';
-let data, writes, ignoreWrite, failWrite, rateWrite, logins, requests;
+let data, writes, ignoreWrite, ignoreQuantity, failWrite, rateWrite, logins, requests;
 beforeEach(() => {
   // Protocol fixtures use virtual pacing; the gate suite measures actual spacing.
   let clock = 0;
   AnyListClient.getInstance().requestGate = new (require('../dist/request-gate.js').RequestGate)(()=>clock, async ms=>{clock+=ms});
   AnyListClient.getInstance().connected = false;
   rateWrite=false; logins=0; requests=0;
-  writes = []; ignoreWrite = false; failWrite = false;
+  writes = []; ignoreWrite = false; ignoreQuantity = false; failWrite = false;
   data = {
     shoppingListsResponse: { newLists: [{ identifier: 'list', name: 'Groceries', items: [] }] },
     starterListsResponse: { recentItemListsResponse: {}, favoriteItemListsResponse: {} },
@@ -48,10 +48,13 @@ mock.method(AnyList.prototype, 'login', async function () {
       const list = data.shoppingListsResponse.newLists.find(l => l.identifier === op.listId);
       if (op.metadata.handlerId === 'add-shopping-list-item') list.items.push(op.listItem);
       else if (op.metadata.handlerId === 'set-list-item-checked') list.items.find(i => i.identifier === op.listItemId).checked = op.updatedValue === 'y';
-      else if (op.metadata.handlerId === 'set-list-item-quantity') {
+      else if (op.metadata.handlerId === 'set-list-item-quantity-v2') {
+        assert.equal(op.updatedValue, null);
+        if (ignoreQuantity) continue;
         const item = list.items.find(i => i.identifier === op.listItemId);
         item.quantityPb = op.listItem.quantityPb; item.deprecatedQuantity = op.listItem.deprecatedQuantity;
-      } else assert.fail('Unexpected operation');
+      } else if (op.metadata.handlerId === 'set-list-item-quantity') continue; // legacy handler does not update quantityPb
+      else assert.fail('Unexpected operation');
     }
     return { body: Buffer.alloc(0) };
   } };
@@ -78,8 +81,8 @@ for (const quantity of [undefined, '', '3', '2 lbs', '1 1/2 cups', 'to taste']) 
     assert.equal(writes[0].listItem.quantityPb?.rawQuantity ?? null, quantity || null);
     assert.equal((await items(call))[0].quantity, quantity || null);
     ok(await call('add_item_to_list', { list_name: 'Groceries', item_name: 'Fixture', quantity: 'different' }));
-    assert.equal(writes.length, 1);
-    assert.equal((await items(call))[0].quantity, quantity || null);
+    assert.equal(writes.length, 2);
+    assert.equal((await items(call))[0].quantity, 'different');
   }));
 }
 test('read structured and deprecated quantities without erasing their units', () => withTools(async call => {
@@ -147,3 +150,62 @@ test('paced authentication wrapper preserves the library post().json() contract'
  AnyListClient.getInstance().wrapRequests(transport);
  assert.deepEqual(await transport.post('auth/token').json(),{access_token:'fixture'});
 });
+
+for (const checked of [false, true]) {
+ for (const quantity of ['8 cups', '', '2 cups']) {
+  test(`set_item_quantity ${JSON.stringify(quantity)} preserves checked=${checked} and other fields`, () => withTools(async call => {
+   const source={identifier:'a',listId:'list',name:'Milk',checked,quantityPb:{rawQuantity:'2 cups'},details:'keep',categoryMatchId:'dairy',storeIds:['store']};
+   data.shoppingListsResponse.newLists[0].items.push(source);
+   const args={list_name:'Groceries',item_id:'a',quantity};
+   ok(await call('set_item_quantity',args));
+   assert.equal((await items(call))[0].quantity,quantity || null);
+   assert.equal((await items(call))[0].checked,checked);
+   assert.equal(source.details,'keep');assert.equal(source.categoryMatchId,'dairy');assert.deepEqual(source.storeIds,['store']);
+   const count=writes.length;ok(await call('set_item_quantity',args));assert.equal(writes.length,count);
+  }));
+ }
+}
+test('existing add without quantity preserves quantity; explicit empty clears it',()=>withTools(async call=>{
+ data.shoppingListsResponse.newLists[0].items.push({identifier:'a',listId:'list',name:'Milk',checked:false,quantityPb:{rawQuantity:'2 cups'}});
+ ok(await call('add_item_to_list',{list_name:'Groceries',item_name:'Milk'}));assert.equal(writes.length,0);
+ assert.equal((await items(call))[0].quantity,'2 cups');
+ ok(await call('add_item_to_list',{list_name:'Groceries',item_name:'Milk',quantity:''}));
+ assert.equal((await items(call))[0].quantity,null);
+}));
+test('quantity setter rejects missing or ambiguous targets without writes',()=>withTools(async call=>{
+ assert.equal((await call('set_item_quantity',{list_name:'Groceries',item_id:'missing',quantity:'3'})).isError,true);
+ data.shoppingListsResponse.newLists.push({identifier:'second',name:'Groceries',items:[]});
+ assert.equal((await call('set_item_quantity',{list_name:'Groceries',item_id:'a',quantity:'3'})).isError,true);
+ assert.equal(writes.length,0);
+}));
+test('ignored and failed quantity writes report failure; retry reconciles',()=>withTools(async call=>{
+ data.shoppingListsResponse.newLists[0].items.push({identifier:'a',listId:'list',name:'Milk',checked:false,quantityPb:{rawQuantity:'2 cups'}});
+ const args={list_name:'Groceries',item_id:'a',quantity:'8 cups'};
+ ignoreWrite=true;assert.equal((await call('set_item_quantity',args)).isError,true);
+ ignoreWrite=false;failWrite=true;assert.equal((await call('set_item_quantity',args)).isError,true);
+ failWrite=false;ok(await call('set_item_quantity',args));assert.equal((await items(call))[0].quantity,'8 cups');
+}));
+
+for (const quantity of ['', undefined]) {
+ test(`restore checked item with quantity ${JSON.stringify(quantity)}`,()=>withTools(async call=>{
+  data.shoppingListsResponse.newLists[0].items.push({identifier:'a',listId:'list',name:'Milk',checked:true,quantityPb:{amount:'2',unit:'cups'}});
+  ok(await call('add_item_to_list',{list_name:'Groceries',item_name:'Milk',...(quantity===undefined?{}:{quantity})}));
+  assert.equal((await items(call))[0].quantity,quantity===undefined?'2 cups':null);
+  assert.equal((await items(call))[0].checked,false);
+ }));
+}
+test('add refuses ambiguous list or item names rather than updating the first',()=>withTools(async call=>{
+ data.shoppingListsResponse.newLists[0].items.push(...['a','b'].map(identifier=>({identifier,listId:'list',name:'Milk',checked:false})));
+ assert.equal((await call('add_item_to_list',{list_name:'Groceries',item_name:'Milk',quantity:'3'})).isError,true);
+ data.shoppingListsResponse.newLists.push({identifier:'second',name:'Groceries',items:[]});
+ assert.equal((await call('add_item_to_list',{list_name:'Groceries',item_name:'New',quantity:'3'})).isError,true);
+ assert.equal(writes.length,0);
+}));
+test('retry of partially applied restore repairs quantity without adding a duplicate',()=>withTools(async call=>{
+ data.shoppingListsResponse.newLists[0].items.push({identifier:'a',listId:'list',name:'Milk',checked:true,quantityPb:{rawQuantity:'2 cups'}});
+ const args={list_name:'Groceries',item_name:'Milk',quantity:'8 cups'};
+ ignoreQuantity=true;assert.equal((await call('add_item_to_list',args)).isError,true);
+ assert.equal((await items(call))[0].checked,false);assert.equal((await items(call))[0].quantity,'2 cups');
+ ignoreQuantity=false;ok(await call('add_item_to_list',args));
+ assert.equal((await items(call)).length,1);assert.equal((await items(call))[0].quantity,'8 cups');
+}));

@@ -157,31 +157,47 @@ export class AnyListClient {
     return verified;
   }
 
+  async setItemQuantity(listId: string, itemId: string, quantity: string) {
+    return this.writeItemQuantity(listId, itemId, quantity, false);
+  }
+
   async restoreItem(listId: string, itemId: string, quantity?: string) {
+    return this.writeItemQuantity(listId, itemId, quantity, true);
+  }
+
+  private async writeItemQuantity(listId: string, itemId: string, quantity: string | undefined, restore: boolean) {
     const data = await this.client._getUserData(false);
     const source = data.shoppingListsResponse.newLists.find(list => list.identifier === listId)
       ?.items.find(item => item.identifier === itemId);
     if (!source) throw new Error('Item unavailable in refreshed snapshot');
     const oldQuantity = (await this.getItemQuantities(listId)).get(itemId) ?? null;
     const expected = quantity === undefined ? oldQuantity : quantity || null;
-    const item = this.client.protobuf.ListItem.decode(source.toBuffer());
-    item.checked = false;
-    item.quantityPb = expected ? { rawQuantity: expected } : null;
-    item.deprecatedQuantity = expected;
-    const operations = [new this.client.protobuf.PBListOperation({
+    const expectedChecked = restore ? false : source.checked;
+    const operations: object[] = [];
+    if (restore && source.checked) operations.push(new this.client.protobuf.PBListOperation({
       metadata: { operationId: randomUUID(), handlerId: 'set-list-item-checked', userId: this.client.uid },
-      listId, listItemId: itemId, listItem: item, updatedValue: 'n',
-    })];
-    if (quantity !== undefined && expected !== oldQuantity) operations.push(new this.client.protobuf.PBListOperation({
-      metadata: { operationId: randomUUID(), handlerId: 'set-list-item-quantity', userId: this.client.uid },
-      listId, listItemId: itemId, listItem: item, updatedValue: quantity,
+      listId, listItemId: itemId, listItem: source, updatedValue: 'n',
     }));
-    const form = new FormData();
-    form.append('operations', new this.client.protobuf.PBListOperationList({ operations }).toBuffer());
-    await this.client.client.post('data/shopping-lists/update', { body: form });
+    if (quantity !== undefined && expected !== oldQuantity) {
+      // The public web client uses the v2 handler and a ListItem quantityPb
+      // payload. The legacy handler does not update the current quantity field.
+      const item = this.client.protobuf.ListItem.decode(source.toBuffer());
+      item.quantityPb = { rawQuantity: quantity };
+      item.deprecatedQuantity = quantity;
+      operations.push(new this.client.protobuf.PBListOperation({
+        metadata: { operationId: randomUUID(), handlerId: 'set-list-item-quantity-v2', userId: this.client.uid },
+        listId, listItemId: itemId, listItem: item,
+      }));
+    }
+    if (operations.length) {
+      const form = new FormData();
+      form.append('operations', new this.client.protobuf.PBListOperationList({ operations }).toBuffer());
+      // No automatic replay: a failed response may follow a successful write.
+      await this.client.client.post('data/shopping-lists/update', { body: form });
+    }
     const verified = (await this.getLists()).find(list => list.identifier === listId)?.getItemById(itemId);
-    if (!verified || verified.checked || (await this.getItemQuantities(listId)).get(itemId) !== expected) {
-      throw new Error('Restored item or requested quantity was not confirmed on a fresh read; refresh before retrying');
+    if (!verified || !!verified.checked !== !!expectedChecked || (await this.getItemQuantities(listId)).get(itemId) !== expected) {
+      throw new Error('Item checked state or requested quantity was not confirmed on a fresh read; refresh before retrying');
     }
     return verified;
   }

@@ -79,6 +79,36 @@ export function registerListTools(server: McpServer) {
   );
 
   server.registerTool(
+    'set_item_quantity',
+    {
+      title: 'Set Item Quantity',
+      description: 'Set the absolute freeform quantity of an existing item, preserving its checked state and other fields. Use item_id from get_list_items. An empty string clears the quantity. Verifies with a fresh read; does not add or multiply quantities.',
+      inputSchema: z.object({
+        list_name: z.string().min(1).describe('Exact shopping list name'),
+        item_id: z.string().min(1).describe('Item ID from get_list_items'),
+        quantity: z.string().describe('Absolute quantity, e.g. "2 lbs" or "3"; empty clears it'),
+      }),
+      annotations: { destructiveHint: false, idempotentHint: true },
+    },
+    serialTool(async ({ list_name, item_id, quantity }) => {
+      try {
+        const client = AnyListClient.getInstance();
+        const matches = (await client.getLists()).filter(list => list.name === list_name);
+        if (matches.length !== 1) throw new Error(matches.length ? `Ambiguous list name: "${list_name}"` : `List not found: "${list_name}"`);
+        const list = matches[0];
+        if (!list.getItemById(item_id)) throw new Error(`Item not found on "${list_name}": ${item_id}`);
+        const oldQuantity = (await client.getItemQuantities(list.identifier)).get(item_id) ?? null;
+        await client.setItemQuantity(list.identifier, item_id, quantity);
+        return { content: [{ type: 'text', text: JSON.stringify({
+          itemId: item_id, listName: list_name, quantity: quantity || null, changed: oldQuantity !== (quantity || null),
+        }, null, 2) }] };
+      } catch (error) {
+        return { content: [{ type: 'text', text: `Quantity not confirmed: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
+      }
+    }),
+  );
+
+  server.registerTool(
     'get_lists',
     {
       title: 'Get Lists',
@@ -159,7 +189,7 @@ export function registerListTools(server: McpServer) {
     'add_item_to_list',
     {
       title: 'Add Item to List',
-      description: 'Add a freeform item to a shopping list. Checks for duplicates before adding.',
+      description: 'Add a freeform item, or restore a checked duplicate. An explicit quantity sets the absolute quantity even for an existing item; omitted quantity preserves it, empty clears it. Verifies changes with a fresh read.',
       inputSchema: z.object({
         item_name: z.string().describe('Name of the item to add'),
         list_name: z.string().describe('Name of the list to add to'),
@@ -169,8 +199,9 @@ export function registerListTools(server: McpServer) {
     serialTool(async ({ item_name, list_name, quantity }) => {
       try {
         const client = AnyListClient.getInstance();
-        await client.getLists();
-        const list = client.getListByName(list_name);
+        const lists = (await client.getLists()).filter(list => list.name === list_name);
+        if (lists.length > 1) throw new Error(`Ambiguous list name: "${list_name}"`);
+        const list = lists[0];
 
         if (!list) {
           return {
@@ -179,17 +210,23 @@ export function registerListTools(server: McpServer) {
           };
         }
 
-        // Check for existing item
+        // Refuse ambiguous targets rather than silently changing the first match.
+        const names = list.items.filter(item => item.name.toLowerCase() === item_name.toLowerCase());
+        if (names.length > 1) throw new Error('Ambiguous item name; use set_item_quantity with an item ID');
         const existing = list.getItemByName(item_name);
         if (existing) {
           if (existing.checked) {
             await client.restoreItem(list.identifier, existing.identifier, quantity);
             return {
-              content: [{ type: 'text', text: `"${item_name}" was already on "${list_name}" (checked off) — unchecked it` }],
+              content: [{ type: 'text', text: `"${item_name}" was already on "${list_name}" (checked off) — unchecked it${quantity === undefined ? "; quantity preserved" : quantity ? `; quantity set to "${quantity}"` : "; quantity cleared"}` }],
             };
           }
+          if (quantity !== undefined) {
+            await client.setItemQuantity(list.identifier, existing.identifier, quantity);
+            return { content: [{ type: 'text', text: `Set quantity of "${item_name}" on "${list_name}" to ${quantity ? `"${quantity}"` : 'empty'}` }] };
+          }
           return {
-            content: [{ type: 'text', text: `"${item_name}" is already on "${list_name}"` }],
+            content: [{ type: 'text', text: `"${item_name}" is already on "${list_name}"; quantity preserved` }],
           };
         }
 
