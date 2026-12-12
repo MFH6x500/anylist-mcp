@@ -340,6 +340,18 @@ Do not replace these overrides with a blind major-version override: AnyList stil
 calls retired APIs. A future upstream migration can remove the adapters after the
 wire and MCP regression suites pass.
 
+The MCP SDK 1.32.2 brings in `cross-spawn` through its `^7.0.5` dependency.
+The lockfile resolves 7.1.2, which clears the Windows process-spawning advisories
+[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m),
+[GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh) and
+[GHSA-w3gc-668g-rf8f](https://github.com/advisories/GHSA-w3gc-668g-rf8f)
+checked on 12 December 2026. The last requires at least 7.1.1. The SDK uses it
+in its stdio **client** transport; this connector runs the stdio server transport.
+These advisories concern Windows command handling, so they do not establish a
+failure on the deployed Macs. The compatible lockfile update removes the affected
+version without a major upgrade, override or audit suppression. Use `npm ci` to
+reproduce it; `npm explain cross-spawn` shows the resolved dependency route.
+
 `npm test` runs the complete connector suite without account access. `npm audit`
 checks both runtime and development dependencies; its result is time-dependent
 and should be checked again when preparing a dependency update. A clean audit
