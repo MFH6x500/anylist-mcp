@@ -209,3 +209,60 @@ test('retry of partially applied restore repairs quantity without adding a dupli
  ignoreQuantity=false;ok(await call('add_item_to_list',args));
  assert.equal((await items(call)).length,1);assert.equal((await items(call))[0].quantity,'8 cups');
 }));
+
+test('60 freeform groceries share one write and readback, retry only reads', () => withTools(async call => {
+  const batch = Array.from({length:60}, (_,i) => ({item_name:'Fixture '+i, quantity:String(i)}));
+  const submit = () => call('add_items_to_list', {list_name:'Groceries', items:batch});
+  const result = JSON.parse(ok(await submit()).content[0].text);
+  assert.equal(result.confirmed.length,60);
+  assert.equal(requests,3);
+  assert.equal(writes.length,60);
+  ok(await submit());
+  assert.equal(requests,4);
+  assert.equal(writes.length,60);
+}));
+
+test('single and batch prefer active, otherwise restore only lowest checked ID', () => withTools(async call => {
+  const rows = data.shoppingListsResponse.newLists[0].items;
+  for (const identifier of ['z','a']) rows.push({identifier,listId:'list',name:'Limes',checked:true,deprecatedQuantity:'4'});
+  ok(await call('add_item_to_list',{list_name:'Groceries', item_name:'limes'}));
+  assert.equal(writes[0].listItemId,'a');
+  rows.push({identifier:'0',listId:'list',name:'Limes',checked:true});
+  ok(await call('add_items_to_list',{list_name:'Groceries',items:[{item_name:'LIMES',quantity:''}]}));
+  assert.deepEqual(writes.map(op=>op.listItemId),['a','a']);
+  assert.equal((await items(call)).filter(i=>!i.checked).length,1);
+}));
+
+test('partial batch identifies unconfirmed quantities and retries without duplication', () => withTools(async call => {
+  data.shoppingListsResponse.newLists[0].items.push({identifier:'a',listId:'list',name:'Milk',checked:true});
+  const batch = [{item_name:'Milk',quantity:'2'}, {item_name:'Basil'}];
+  const submit = () => call('add_items_to_list',{list_name:'Groceries',items:batch});
+  ignoreQuantity=true;
+  const failed=await submit();
+  assert.equal(failed.isError,true);
+  assert.deepEqual(JSON.parse(failed.content[0].text).unconfirmed,[batch[0]]);
+  ignoreQuantity=false;
+  ok(await submit());
+  assert.equal((await items(call)).length,2);
+}));
+
+test('ambiguous active matches and repeated inputs refuse before writing', () => withTools(async call => {
+  data.shoppingListsResponse.newLists[0].items.push(...['a','b'].map(identifier=>({identifier,listId:'list',name:'Milk',checked:false})));
+  for (const names of [['New','Milk'],['New',' new ']]) {
+    const result=await call('add_items_to_list',{list_name:'Groceries',items:names.map(item_name=>({item_name}))});
+    assert.equal(result.isError,true);
+  }
+  assert.equal(writes.length,0);
+}));
+
+test('batch cooldown retains all requested rows without replay', () => withTools(async call => {
+  rateWrite=true;
+  const batch=[{item_name:'Milk',quantity:'4'}, {item_name:'Basil'}];
+  const result=await call('add_items_to_list',{list_name:'Groceries',items:batch});
+  assert.equal(result.isError,true);
+  const receipt=JSON.parse(result.content[0].text);
+  assert.deepEqual(receipt.unconfirmed,batch);
+  assert.deepEqual(receipt.confirmed,[]);
+  assert.match(receipt.error,/retry after/);
+  assert.equal(requests,2);
+}));

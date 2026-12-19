@@ -186,10 +186,36 @@ export function registerListTools(server: McpServer) {
   );
 
   server.registerTool(
+    'add_items_to_list',
+    {
+      title: 'Add Shopping List Items',
+      description: 'Send 1–100 distinct freeform groceries in one update. Prefer an active match or restore one checked copy. Quantities are absolute, omitted preserves and empty clears. Refresh before retrying unconfirmed items.',
+      inputSchema: z.object({
+        list_name: z.string().min(1),
+        items: z.array(z.object({
+          item_name: z.string().trim().min(1).max(4096),
+          quantity: z.string().max(4096).optional(),
+        })).min(1).max(100),
+      }),
+    },
+    serialTool(async ({ list_name, items }) => {
+      try {
+        const result = await AnyListClient.getInstance().addItems(list_name, items);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: result.unconfirmed.length > 0 };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify({
+          confirmed: [], unconfirmed: items, error: message, next: 'Refresh before retrying. A write may have persisted.',
+        }) }] };
+      }
+    }),
+  );
+
+  server.registerTool(
     'add_item_to_list',
     {
       title: 'Add Item to List',
-      description: 'Add a freeform item, or restore a checked duplicate. An explicit quantity sets the absolute quantity even for an existing item; omitted quantity preserves it, empty clears it. Verifies changes with a fresh read.',
+      description: 'For multiple groceries use add_items_to_list. Add one item or restore one checked duplicate. An explicit quantity sets the absolute quantity even for an existing item; omitted quantity preserves it, empty clears it. Verifies changes with a fresh read.',
       inputSchema: z.object({
         item_name: z.string().describe('Name of the item to add'),
         list_name: z.string().describe('Name of the list to add to'),
@@ -210,10 +236,7 @@ export function registerListTools(server: McpServer) {
           };
         }
 
-        // Refuse ambiguous targets rather than silently changing the first match.
-        const names = list.items.filter(item => item.name.toLowerCase() === item_name.toLowerCase());
-        if (names.length > 1) throw new Error('Ambiguous item name; use set_item_quantity with an item ID');
-        const existing = list.getItemByName(item_name);
+        const existing = client.matchGrocery(list, item_name);
         if (existing) {
           if (existing.checked) {
             await client.restoreItem(list.identifier, existing.identifier, quantity);

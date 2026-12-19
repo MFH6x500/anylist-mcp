@@ -88,6 +88,7 @@ ANYLIST_EMAIL=you@example.com ANYLIST_PASSWORD=secret npm run dev
 | `get_list_items` | Get list items with quantities, categoryMatchId and categoryName |
 | `get_categories` | Get account category names and match IDs, including custom categories |
 | `set_item_category` | Assign an existing item to a category with fresh-read verification, or return it to Other |
+| `add_items_to_list` | Add or restore up to 100 distinct groceries in one verified update |
 | `add_item_to_list` | Add or restore an item; an explicit quantity also updates an existing item, verified by a fresh read |
 | `set_item_quantity` | Set or clear an existing item’s absolute quantity by ID, preserving its checked state |
 | `add_ingredient_to_list` | Add a recipe ingredient to a list with proper categorization |
@@ -213,10 +214,26 @@ Bulk recipe failures report confirmed additions/restores, already-present items,
 the unconfirmed ingredient remainder and recipes not attempted. A failed write
 may have persisted: refresh before resubmitting. `add_ingredients_to_list` accepts
 saved recipe selectors, not an arbitrary freeform shopping list. For freeform
-items use sequential `add_item_to_list` calls, retaining every failed item's
-name and quantity for reconciliation. Success is server readback, not proof
+items use `add_items_to_list` and retain any unconfirmed names and quantities. Success is server readback, not proof
 that a particular phone has synced. Blank phone lists alongside items visible
 to another household member do not prove lost writes or a general outage.
+
+### `add_items_to_list`
+
+Send one batch at a time, with 1–100 distinct names. For example
+
+```json
+{"list_name":"Groceries","items":[{"item_name":"Limes","quantity":"4"},{"item_name":"Basil"}]}
+```
+
+Combine repeated names first. The tool checks the entire batch before writing,
+sends at most one update and verifies changed batches in one fresh read.
+Both freeform tools prefer the sole active match. With only checked matches
+they restore one by ascending ID and leave the other copies alone. Quantity
+rules below apply to both. The result separates `confirmed` and `unconfirmed`
+inputs. On failure without readback, treat the entire batch as uncertain.
+Wait out any cooldown, refresh with `get_list_items` and retry only outstanding
+changes.
 
 ### `add_item_to_list`
 
@@ -237,7 +254,7 @@ A new item is reported as added only after a fresh read confirms its name and
 quantity. An error after sending a write does not imply rollback; retrying first
 refreshes the list and uses the existing duplicate checks. An explicitly supplied quantity replaces the quantity of an unchecked existing
 item as an absolute value; it does not add or multiply amounts. Omitting it preserves
-the value. Ambiguous list or item names refuse without a write; use an item ID
+the value. Ambiguous lists or multiple active matches refuse without a write; use an item ID
 with `set_item_quantity` to distinguish duplicate item names. Restoring a checked item uses the supplied quantity,
 including clearing it with an empty string; omitting quantity preserves the old
 value. Both the unchecked state and quantity are verified by a fresh read. The two bulk
